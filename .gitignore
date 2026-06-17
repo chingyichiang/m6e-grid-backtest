@@ -1,0 +1,6 @@
+# OS / editor / cloud-sync junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*~

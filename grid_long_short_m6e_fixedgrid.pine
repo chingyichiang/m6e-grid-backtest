@@ -1,0 +1,281 @@
+//@version=6
+// =============================================================================
+// FIXED-GRID backtest — Long + Short, Micro EUR/USD (M6E)
+// -----------------------------------------------------------------------------
+// Fixes the inventory-conservation bug of the daily-reset version. The grid is
+// a PERSISTENT set of price levels anchored at the open; each level is one slot
+// that remembers its state across days, so it never re-buys a level it already
+// holds. Inventory therefore obeys |long| + |short| = initInv*2 inside the band,
+// exactly as the long/short grids are mirror images of each other.
+//
+// Level n sits at  P(n) = anchor + n*interval.
+//   LONG  slot:  ARMED-BUY (rest buy @ P)  --price down-->  HELD (rest sell @ P+profit)
+//                HELD       --price up to P+profit-->        ARMED-BUY  (banks profit)
+//   SHORT slot:  ARMED-SELL (rest short @ P) --price up-->   SHORT (rest cover @ P-profit)
+//                SHORT      --price down to P-profit-->      ARMED-SELL (banks profit)
+//
+// Seed: long holds slots n=0..initInv-1 (sell orders above), short holds slots
+// n=0..-(initInv-1) (cover orders below), both entered at the open. Long arms
+// buys below; short arms sells above. Levels outside that are inactive until a
+// block re-inventory (out-of-band) activates them.
+//
+// Realized = cash + (held-lot cost basis), so it is EXACT per lot (no average-
+// cost smearing). Realized + Unrealized = Total. Apply to an M6E 1H chart.
+// =============================================================================
+indicator("Grid Backtest FIXED-GRID — Long+Short (M6E)", overlay=false, precision=0)
+
+// ===================== Inputs =====================
+interval   = input.float(0.0010, "Interval (grid step)",       step=0.0001, group="Grid")
+profit     = input.float(0.0011, "Profit offset",              step=0.0001, group="Grid")
+initInv    = input.int(70,       "Initial inventory (contracts)",           group="Grid")
+blockInv   = input.int(10,       "Replenish block size (out of band)",      group="Grid")
+
+ptValue    = input.float(12500.0,"Contract point value (USD per 1.0)",      group="Account")
+commPerC   = input.float(1.5,    "Commission per contract (USD)",           group="Account")
+capPerSide = input.float(60000.0,"Capital per side (USD)",                  group="Account")
+
+showSide   = input.string("Combined", "Equity to plot", options=["Long","Short","Combined"], group="Display")
+
+useDates   = input.bool(true,  "Limit to date range",                      group="Backtest window")
+startTime  = input.time(timestamp("01 Dec 2025 00:00 +0000"), "Start",     group="Backtest window")
+endTime    = input.time(timestamp("01 Jan 2100 00:00 +0000"), "End",       group="Backtest window")
+inWindow   = (not useDates) or (time >= startTime and time <= endTime)
+
+// MAXN = how many grid levels each direction. 250 covers +/- 2500 pips from the anchor.
+int MAXN = 250
+
+tick = syminfo.mintick
+pv   = ptValue
+comm = commPerC
+rnd(x) => math.round(x / tick) * tick
+
+// ===================== State =====================
+// Slot states:  LONG  0=inactive, 1=armed-buy, 2=held
+//               SHORT 0=inactive, 1=armed-sell, 2=short
+var longState  = array.new<int>(2 * MAXN + 1, 0)
+var longEntry  = array.new<float>(2 * MAXN + 1, na)
+var shortState = array.new<int>(2 * MAXN + 1, 0)
+var shortEntry = array.new<float>(2 * MAXN + 1, na)
+
+var float anchor     = na
+var int   anchorTime = na
+var bool  inited     = false
+
+var float posL      = 0.0
+var float cashL     = 0.0
+var float sumEntryL = 0.0       // sum of entry prices of currently-held long lots
+var int   nTrL      = 0
+var int   cyclesL   = 0         // completed long round trips (a held lot sold)
+
+var float posS      = 0.0
+var float cashS     = 0.0
+var float sumEntryS = 0.0
+var int   nTrS      = 0
+var int   cyclesS   = 0
+
+var float peakComb  = na
+var float maxDD     = 0.0
+
+// ===================== One-time seed at the open =====================
+if inWindow and not inited
+    anchor := open
+    anchorTime := time
+    // long inventory: HELD slots n = 0 .. initInv-1 (entered at open)
+    for n = 0 to initInv - 1
+        idx = n + MAXN
+        array.set(longState, idx, 2)
+        array.set(longEntry, idx, anchor)
+    posL      := initInv
+    cashL     := -initInv * anchor * pv - initInv * comm
+    sumEntryL := initInv * anchor
+    nTrL      := initInv
+    // arm long buys below: n = -1 .. -MAXN
+    for k = 1 to MAXN
+        array.set(longState, MAXN - k, 1)
+
+    // short inventory: SHORT slots n = 0 .. -(initInv-1) (entered at open)
+    for n = 0 to initInv - 1
+        idx = -n + MAXN
+        array.set(shortState, idx, 2)
+        array.set(shortEntry, idx, anchor)
+    posS      := -initInv
+    cashS     := initInv * anchor * pv - initInv * comm
+    sumEntryS := initInv * anchor
+    nTrS      := initInv
+    // arm short sells above: n = 1 .. MAXN
+    for k = 1 to MAXN
+        array.set(shortState, k + MAXN, 1)
+
+    inited := true
+
+// ===================== Per-bar grid processing =====================
+upBar = close >= open
+
+// only the levels the bar actually spans can change state (clamped BOTH sides to the array range)
+nLoRaw = int(math.floor((low  - anchor) / interval)) - 2
+nHiRaw = int(math.ceil ((high - anchor) / interval)) + 2
+nLo = math.max(-MAXN, math.min(MAXN, nLoRaw))
+nHi = math.max(-MAXN, math.min(MAXN, nHiRaw))
+
+if inited and inWindow
+    for n = nLo to nHi
+        idx   = n + MAXN
+        P     = rnd(anchor + n * interval)
+        Tsell = rnd(P + profit)     // long sell trigger / short level
+        Pcov  = rnd(P - profit)     // short cover trigger
+
+        // ---------------- LONG ----------------
+        st = array.get(longState, idx)
+        if upBar
+            if st == 2 and high >= Tsell
+                posL := posL - 1
+                cashL := cashL + Tsell * pv - comm
+                sumEntryL := sumEntryL - array.get(longEntry, idx)
+                nTrL := nTrL + 1
+                cyclesL := cyclesL + 1
+                array.set(longState, idx, 1)
+                st := 1
+            if st == 1 and low <= P
+                posL := posL + 1
+                cashL := cashL - P * pv - comm
+                sumEntryL := sumEntryL + P
+                array.set(longEntry, idx, P)
+                nTrL := nTrL + 1
+                array.set(longState, idx, 2)
+        else
+            if st == 1 and low <= P
+                posL := posL + 1
+                cashL := cashL - P * pv - comm
+                sumEntryL := sumEntryL + P
+                array.set(longEntry, idx, P)
+                nTrL := nTrL + 1
+                array.set(longState, idx, 2)
+                st := 2
+            if st == 2 and high >= Tsell
+                posL := posL - 1
+                cashL := cashL + Tsell * pv - comm
+                sumEntryL := sumEntryL - array.get(longEntry, idx)
+                nTrL := nTrL + 1
+                cyclesL := cyclesL + 1
+                array.set(longState, idx, 1)
+
+        // ---------------- SHORT ----------------
+        sst = array.get(shortState, idx)
+        if not upBar
+            if sst == 2 and low <= Pcov
+                posS := posS + 1
+                cashS := cashS - Pcov * pv - comm
+                sumEntryS := sumEntryS - array.get(shortEntry, idx)
+                nTrS := nTrS + 1
+                cyclesS := cyclesS + 1
+                array.set(shortState, idx, 1)
+                sst := 1
+            if sst == 1 and high >= P
+                posS := posS - 1
+                cashS := cashS + P * pv - comm
+                sumEntryS := sumEntryS + P
+                array.set(shortEntry, idx, P)
+                nTrS := nTrS + 1
+                array.set(shortState, idx, 2)
+        else
+            if sst == 1 and high >= P
+                posS := posS - 1
+                cashS := cashS + P * pv - comm
+                sumEntryS := sumEntryS + P
+                array.set(shortEntry, idx, P)
+                nTrS := nTrS + 1
+                array.set(shortState, idx, 2)
+                sst := 2
+            if sst == 2 and low <= Pcov
+                posS := posS + 1
+                cashS := cashS - Pcov * pv - comm
+                sumEntryS := sumEntryS - array.get(shortEntry, idx)
+                nTrS := nTrS + 1
+                cyclesS := cyclesS + 1
+                array.set(shortState, idx, 1)
+
+    // ---------- out-of-band block re-inventory ----------
+    if posL <= 0
+        base = int(math.round((close - anchor) / interval))
+        for m = 1 to blockInv
+            idx2 = math.min(2 * MAXN, math.max(0, base + m + MAXN))
+            if array.get(longState, idx2) != 2
+                array.set(longState, idx2, 2)
+                array.set(longEntry, idx2, close)
+        posL := posL + blockInv
+        cashL := cashL - blockInv * close * pv - blockInv * comm
+        sumEntryL := sumEntryL + blockInv * close
+        nTrL := nTrL + blockInv
+
+    if posS >= 0
+        base = int(math.round((close - anchor) / interval))
+        for m = 1 to blockInv
+            idx2 = math.min(2 * MAXN, math.max(0, base - m + MAXN))
+            if array.get(shortState, idx2) != 2
+                array.set(shortState, idx2, 2)
+                array.set(shortEntry, idx2, close)
+        posS := posS - blockInv
+        cashS := cashS + blockInv * close * pv - blockInv * comm
+        sumEntryS := sumEntryS + blockInv * close
+
+// ===================== Realized / unrealized / equity =====================
+realL = inited ? cashL + sumEntryL * pv : 0.0           // exact banked profit (net of commission)
+realS = inited ? cashS - sumEntryS * pv : 0.0
+totL  = inited ? cashL + posL * close * pv : 0.0
+totS  = inited ? cashS + posS * close * pv : 0.0
+unreL = totL - realL
+unreS = totS - realS
+eqC   = totL + totS
+
+avgCostL = posL > 0 ? sumEntryL / posL : na
+avgCostS = posS < 0 ? sumEntryS / (-posS) : na
+
+peakComb := na(peakComb) ? eqC : math.max(peakComb, eqC)
+maxDD    := math.max(maxDD, peakComb - eqC)
+
+plotEq = showSide == "Long" ? totL : showSide == "Short" ? totS : eqC
+plot(plotEq, "Equity (P&L USD)", color=color.new(color.teal, 0), linewidth=2)
+hline(0, "Break-even", color=color.gray, linestyle=hline.style_dashed)
+
+plot(posL,  "posL",       display=display.data_window)
+plot(posS,  "posS",       display=display.data_window)
+plot(realL, "realized L", display=display.data_window)
+plot(realS, "realized S", display=display.data_window)
+plot(totL,  "total L",    display=display.data_window)
+plot(totS,  "total S",    display=display.data_window)
+
+// ===================== Dashboard =====================
+var table t = table.new(position.top_right, 2, 15, border_width=1)
+f(v) => str.tostring(v, "#,###.##")
+clr(v) => v >= 0 ? color.green : color.red
+if barstate.islast
+    table.cell(t, 0, 0,  "Metric", text_color=color.white, bgcolor=color.new(color.blue, 0))
+    table.cell(t, 1, 0,  "Value",  text_color=color.white, bgcolor=color.new(color.blue, 0))
+    table.cell(t, 0, 1,  "Combined REALIZED")
+    table.cell(t, 1, 1,  f(realL + realS), text_color=clr(realL + realS))
+    table.cell(t, 0, 2,  "Combined UNREALIZED")
+    table.cell(t, 1, 2,  f(unreL + unreS), text_color=clr(unreL + unreS))
+    table.cell(t, 0, 3,  "Combined TOTAL P&L")
+    table.cell(t, 1, 3,  f(eqC), text_color=clr(eqC))
+    table.cell(t, 0, 4,  "Long  realized / total")
+    table.cell(t, 1, 4,  f(realL) + " / " + f(totL), text_color=clr(totL))
+    table.cell(t, 0, 5,  "Short realized / total")
+    table.cell(t, 1, 5,  f(realS) + " / " + f(totS), text_color=clr(totS))
+    table.cell(t, 0, 6,  "Return on capital %")
+    table.cell(t, 1, 6,  f(eqC / (2 * capPerSide) * 100) + "%")
+    table.cell(t, 0, 7,  "Max drawdown (USD)")
+    table.cell(t, 1, 7,  f(maxDD), text_color=color.red)
+    table.cell(t, 0, 8,  "Long avg cost")
+    table.cell(t, 1, 8,  str.tostring(avgCostL))
+    table.cell(t, 0, 9,  "Short avg cost")
+    table.cell(t, 1, 9,  str.tostring(avgCostS))
+    table.cell(t, 0, 10, "Long inventory")
+    table.cell(t, 1, 10, str.tostring(posL))
+    table.cell(t, 0, 11, "Short inventory")
+    table.cell(t, 1, 11, str.tostring(posS))
+    table.cell(t, 0, 12, "Trades (L / S)")
+    table.cell(t, 1, 12, str.tostring(nTrL) + " / " + str.tostring(nTrS))
+    table.cell(t, 0, 13, "Round trips (L / S)")
+    table.cell(t, 1, 13, str.tostring(cyclesL) + " / " + str.tostring(cyclesS))
+    table.cell(t, 0, 14, "Anchor (date @ price)")
+    table.cell(t, 1, 14, str.format_time(anchorTime, "yyyy-MM-dd HH:mm") + " @ " + str.tostring(anchor, "#.#####"))

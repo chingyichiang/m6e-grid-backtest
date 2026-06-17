@@ -1,0 +1,241 @@
+//@version=6
+// =============================================================================
+// Dual-account grid backtest — Long side + Short side, Micro EUR/USD (M6E)
+// -----------------------------------------------------------------------------
+// One TradingView strategy can hold only ONE net position, so a simultaneous
+// long-account + short-account grid cannot be expressed with strategy.entry.
+// This script therefore does MANUAL accounting for both sides (signed position
+// + cash, marked to market) and shows a custom stats dashboard.
+//
+// Total equity per side = cash flow from all fills + position * price * pointVal.
+// (Matching-method independent, so we track position+cash, not per-unit basis.)
+//
+// Apply to an M6E 1H chart, ~6 months of history.
+// =============================================================================
+indicator("Grid Backtest — Long+Short (M6E)", overlay=false, precision=0)
+
+// ===================== Inputs =====================
+interval   = input.float(0.0010, "Buy/interval step",          step=0.0001, group="Grid")
+profit     = input.float(0.0011, "Profit offset",              step=0.0001, group="Grid")
+nLevels    = input.int(10,       "Grid orders per side / day",               group="Grid")
+initInv    = input.int(70,       "Initial inventory (contracts)",            group="Grid")
+blockInv   = input.int(10,       "Replenish block size",                     group="Grid")
+
+ptValue    = input.float(12500.0,"Contract point value (USD per 1.0)",       group="Account")
+commPerC   = input.float(1.5,    "Commission per contract (USD)",            group="Account")
+capPerSide = input.float(60000.0,"Capital per side (USD)",                   group="Account")
+
+showSide   = input.string("Combined", "Equity to plot", options=["Long","Short","Combined"], group="Display")
+
+tick = syminfo.mintick
+rnd(x) => math.round(x / tick) * tick
+
+// ===================== State =====================
+// Long account
+var float posL    = 0.0
+var float cashL   = 0.0
+var float lastTrL = na          // price of last executed long trade
+var float benchL  = na          // today's benchmark
+var int   upFillL = 0           // sells filled today (above)
+var int   dnFillL = 0           // buys  filled today (below)
+var int   nTrL    = 0
+
+// Short account
+var float posS    = 0.0
+var float cashS   = 0.0
+var float lastTrS = na
+var float benchS  = na
+var int   dnFillS = 0           // buy-backs filled today (below)
+var int   upFillS = 0           // sells filled today (above)
+var int   nTrS    = 0
+
+var bool  inited   = false
+var float peakComb = na
+var float maxDD    = 0.0
+
+// New trading day detection
+dStart = time("D")
+newDay = na(dStart[1]) or (dStart != dStart[1])
+
+// ===================== Daily setup =====================
+if newDay
+    if not inited
+        // ---- First day: establish inventories at the open ----
+        posL    := initInv
+        cashL   := -initInv * open * ptValue - initInv * commPerC
+        lastTrL := open
+        benchL  := open
+        nTrL    := initInv
+
+        posS    := -initInv
+        cashS   := initInv * open * ptValue - initInv * commPerC
+        lastTrS := open
+        benchS  := open
+        nTrS    := initInv
+
+        inited  := true
+    else
+        // ---- LONG benchmark / gap handling ----
+        bL         = lastTrL
+        firstSellL = rnd(bL + profit)
+        firstBuyL  = rnd(bL - interval)
+        if open >= firstSellL
+            // gap up -> take profit on 1 unit at market, becomes new benchmark
+            posL    := posL - 1
+            cashL   := cashL + open * ptValue - commPerC
+            nTrL    := nTrL + 1
+            lastTrL := open
+            benchL  := open
+            if posL <= 0
+                posL  := posL + blockInv
+                cashL := cashL - blockInv * open * ptValue - blockInv * commPerC
+                nTrL  := nTrL + blockInv
+        else if open <= firstBuyL
+            // gap down -> add 1 unit at market
+            posL    := posL + 1
+            cashL   := cashL - open * ptValue - commPerC
+            nTrL    := nTrL + 1
+            lastTrL := open
+            benchL  := open
+        else
+            benchL  := bL
+
+        // ---- SHORT benchmark / gap handling ----
+        bS          = lastTrS
+        firstCoverS = rnd(bS - profit)     // buy-back (profit) below
+        firstSellS  = rnd(bS + interval)   // add short above
+        if open <= firstCoverS
+            // gap down -> cover 1 unit at market, becomes new benchmark
+            posS    := posS + 1
+            cashS   := cashS - open * ptValue - commPerC
+            nTrS    := nTrS + 1
+            lastTrS := open
+            benchS  := open
+            if posS >= 0
+                posS  := posS - blockInv
+                cashS := cashS + blockInv * open * ptValue - blockInv * commPerC
+                nTrS  := nTrS + blockInv
+        else if open >= firstSellS
+            // gap up -> add 1 short at market
+            posS    := posS - 1
+            cashS   := cashS + open * ptValue - commPerC
+            nTrS    := nTrS + 1
+            lastTrS := open
+            benchS  := open
+        else
+            benchS  := bS
+
+    // reset daily fill counters
+    upFillL := 0
+    dnFillL := 0
+    dnFillS := 0
+    upFillS := 0
+
+// ===================== Intraday fills =====================
+// A single 1H candle can cross several grid levels; fill all newly-crossed ones.
+if inited and not na(benchL)
+    // ----- LONG: sells above benchmark -----
+    upTarget = high >= benchL + profit ? math.min(nLevels, int(math.floor((high - (benchL + profit)) / interval + 1e-9)) + 1) : 0
+    float lastSellPxL = na
+    if upTarget > upFillL
+        for i = upFillL to upTarget - 1
+            lvl     = rnd(benchL + profit + i * interval)
+            posL    := posL - 1
+            cashL   := cashL + lvl * ptValue - commPerC
+            nTrL    := nTrL + 1
+            if posL <= 0
+                posL  := posL + blockInv
+                cashL := cashL - blockInv * close * ptValue - blockInv * commPerC
+                nTrL  := nTrL + blockInv
+        lastSellPxL := rnd(benchL + profit + (upTarget - 1) * interval)
+        upFillL := upTarget
+
+    // ----- LONG: buys below benchmark -----
+    dnTarget = low <= benchL - interval ? math.min(nLevels, int(math.floor((benchL - low) / interval + 1e-9))) : 0
+    float lastBuyPxL = na
+    if dnTarget > dnFillL
+        for i = dnFillL to dnTarget - 1
+            lvl   = rnd(benchL - interval * (i + 1))
+            posL  := posL + 1
+            cashL := cashL - lvl * ptValue - commPerC
+            nTrL  := nTrL + 1
+        lastBuyPxL := rnd(benchL - interval * dnTarget)
+        dnFillL := dnTarget
+
+    // resolve last long trade price (intrabar order proxy via close vs open)
+    if not na(lastSellPxL) or not na(lastBuyPxL)
+        if close >= open
+            lastTrL := not na(lastSellPxL) ? lastSellPxL : lastBuyPxL
+        else
+            lastTrL := not na(lastBuyPxL) ? lastBuyPxL : lastSellPxL
+
+if inited and not na(benchS)
+    // ----- SHORT: buy-backs below benchmark -----
+    cvTarget = low <= benchS - profit ? math.min(nLevels, int(math.floor((benchS - profit - low) / interval + 1e-9)) + 1) : 0
+    float lastCovPxS = na
+    if cvTarget > dnFillS
+        for i = dnFillS to cvTarget - 1
+            lvl   = rnd(benchS - profit - i * interval)
+            posS  := posS + 1
+            cashS := cashS - lvl * ptValue - commPerC
+            nTrS  := nTrS + 1
+            if posS >= 0
+                posS  := posS - blockInv
+                cashS := cashS + blockInv * close * ptValue - blockInv * commPerC
+                nTrS  := nTrS + blockInv
+        lastCovPxS := rnd(benchS - profit - (cvTarget - 1) * interval)
+        dnFillS := cvTarget
+
+    // ----- SHORT: sells above benchmark -----
+    suTarget = high >= benchS + interval ? math.min(nLevels, int(math.floor((high - benchS) / interval + 1e-9))) : 0
+    float lastSellPxS = na
+    if suTarget > upFillS
+        for i = upFillS to suTarget - 1
+            lvl   = rnd(benchS + interval * (i + 1))
+            posS  := posS - 1
+            cashS := cashS + lvl * ptValue - commPerC
+            nTrS  := nTrS + 1
+        lastSellPxS := rnd(benchS + interval * suTarget)
+        upFillS := suTarget
+
+    if not na(lastCovPxS) or not na(lastSellPxS)
+        if close >= open
+            lastTrS := not na(lastSellPxS) ? lastSellPxS : lastCovPxS
+        else
+            lastTrS := not na(lastCovPxS) ? lastCovPxS : lastSellPxS
+
+// ===================== Equity / drawdown =====================
+eqL = inited ? cashL + posL * close * ptValue : 0.0
+eqS = inited ? cashS + posS * close * ptValue : 0.0
+eqC = eqL + eqS
+
+peakComb := na(peakComb) ? eqC : math.max(peakComb, eqC)
+dd       = peakComb - eqC
+maxDD    := math.max(maxDD, dd)
+
+plotEq = showSide == "Long" ? eqL : showSide == "Short" ? eqS : eqC
+plot(plotEq, "Equity (P&L USD)", color=color.new(color.teal, 0), linewidth=2)
+hline(0, "Break-even", color=color.gray, linestyle=hline.style_dashed)
+
+// ===================== Dashboard =====================
+var table t = table.new(position.top_right, 2, 9, border_width=1)
+f(v) => str.tostring(v, "#,###.##")
+if barstate.islast
+    table.cell(t, 0, 0, "Metric", text_color=color.white, bgcolor=color.new(color.blue, 0))
+    table.cell(t, 1, 0, "Value",  text_color=color.white, bgcolor=color.new(color.blue, 0))
+    table.cell(t, 0, 1, "Long P&L (USD)")
+    table.cell(t, 1, 1, f(eqL), text_color = eqL >= 0 ? color.green : color.red)
+    table.cell(t, 0, 2, "Short P&L (USD)")
+    table.cell(t, 1, 2, f(eqS), text_color = eqS >= 0 ? color.green : color.red)
+    table.cell(t, 0, 3, "Combined P&L (USD)")
+    table.cell(t, 1, 3, f(eqC), text_color = eqC >= 0 ? color.green : color.red)
+    table.cell(t, 0, 4, "Return on capital %")
+    table.cell(t, 1, 4, f(eqC / (2 * capPerSide) * 100) + "%")
+    table.cell(t, 0, 5, "Max drawdown (USD)")
+    table.cell(t, 1, 5, f(maxDD), text_color=color.red)
+    table.cell(t, 0, 6, "Long inventory")
+    table.cell(t, 1, 6, str.tostring(posL))
+    table.cell(t, 0, 7, "Short inventory")
+    table.cell(t, 1, 7, str.tostring(posS))
+    table.cell(t, 0, 8, "Trades (L / S)")
+    table.cell(t, 1, 8, str.tostring(nTrL) + " / " + str.tostring(nTrS))

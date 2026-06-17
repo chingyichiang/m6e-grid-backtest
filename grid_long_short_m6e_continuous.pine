@@ -1,0 +1,401 @@
+//@version=6
+// =============================================================================
+// CONTINUOUS grid backtest — Long + Short, Micro EUR/USD (M6E)
+// -----------------------------------------------------------------------------
+// Difference vs the fixed-daily version: grid LINES refill all day.
+//   - Each line is a little state machine that oscillates between bought/sold.
+//   - Grid is still re-anchored every morning to the last trade (gap + depletion
+//     rules identical to the daily version).
+//
+// Two ladders per side (matches the order list you place each morning):
+//   LONG  sell-ladder (above): sell @ L, rebuy @ L-profit, resell @ L ...
+//   LONG  buy-ladder  (below): buy  @ L, sell  @ L+profit, rebuy @ L ...
+//   SHORT mirrors both.
+//
+// Every round trip nets `profit` (0.0011). The `interval` (0.0010) only sets
+// the spacing of the grid LINES (where new positions are opened), not the
+// distance to the closing leg.
+//
+// REALIZED vs UNREALIZED:
+//   Each side tracks an average cost. Realized = cash + pos*avgCost*pv (profit
+//   already banked, net of commission). Unrealized = pos*(close-avgCost)*pv
+//   (paper P&L on inventory still held). Realized + Unrealized = total P&L.
+//   NOTE: this is AVERAGE-COST accounting over the whole inventory, so an
+//   individual sell does NOT show as a flat 0.0011 — it shows sell price vs the
+//   blended average cost of all units held.
+//
+// Accounting is manual because one TradingView strategy can't hold a long AND
+// short account at once. Apply to an M6E 1H chart, ~6 months of history.
+// =============================================================================
+indicator("Grid Backtest CONTINUOUS — Long+Short (M6E)", overlay=false, precision=0)
+
+// ===================== Inputs =====================
+interval   = input.float(0.0010, "Interval (rebuy/grid step)",  step=0.0001, group="Grid")
+profit     = input.float(0.0011, "Profit offset",               step=0.0001, group="Grid")
+nLevels    = input.int(10,       "Grid lines per ladder",                    group="Grid")
+initInv    = input.int(70,       "Initial inventory (contracts)",            group="Grid")
+blockInv   = input.int(10,       "Replenish block size",                     group="Grid")
+
+ptValue    = input.float(12500.0,"Contract point value (USD per 1.0)",       group="Account")
+commPerC   = input.float(1.5,    "Commission per contract (USD)",            group="Account")
+capPerSide = input.float(60000.0,"Capital per side (USD)",                   group="Account")
+
+showSide   = input.string("Combined", "Equity to plot", options=["Long","Short","Combined"], group="Display")
+debugLog   = input.bool(false, "Log each bar's fills to Pine Logs",        group="Debug")
+
+tick = syminfo.mintick
+pv   = ptValue
+comm = commPerC
+rnd(x) => math.round(x / tick) * tick
+
+// ===================== State =====================
+var float posL     = 0.0
+var float cashL    = 0.0
+var float avgCostL = na          // average entry price of current long inventory
+var float lastTrL  = na
+var float benchL   = na
+var int   nTrL     = 0
+var int   cyclesL  = 0          // completed grid round trips (long)
+
+var float posS     = 0.0
+var float cashS    = 0.0
+var float avgCostS = na          // average entry price of current short inventory
+var float lastTrS  = na
+var float benchS   = na
+var int   nTrS     = 0
+var int   cyclesS  = 0          // completed grid round trips (short)
+
+// Line state machines (true/false meaning documented at init)
+var suLoadedL = array.new<bool>(nLevels, true)   // LONG sell-ladder: true=holding (armed to sell)
+var bdFilledL = array.new<bool>(nLevels, false)  // LONG buy-ladder:  true=bought (armed to take profit)
+var scShortS  = array.new<bool>(nLevels, true)   // SHORT cover-ladder: true=short (armed to buy back)
+var saShortS  = array.new<bool>(nLevels, false)  // SHORT add-ladder:  true=short (armed to buy back)
+
+var bool  inited   = false
+var float peakComb = na
+var float maxDD    = 0.0
+
+dStart = time("D")
+newDay = na(dStart[1]) or (dStart != dStart[1])
+
+// ===================== Daily anchor / gap =====================
+if newDay
+    if not inited
+        avgCostL := open
+        posL     := initInv
+        cashL    := -initInv * open * pv - initInv * comm
+        lastTrL  := open
+        benchL   := open
+        nTrL     := initInv
+
+        avgCostS := open
+        posS     := -initInv
+        cashS    := initInv * open * pv - initInv * comm
+        lastTrS  := open
+        benchS   := open
+        nTrS     := initInv
+
+        inited   := true
+    else
+        // LONG benchmark / gap
+        bL         = lastTrL
+        firstSellL = rnd(bL + profit)
+        firstBuyL  = rnd(bL - interval)
+        if open >= firstSellL
+            posL    := posL - 1                      // gap-up: sell (avg cost unchanged)
+            cashL   := cashL + open * pv - comm
+            nTrL    := nTrL + 1
+            lastTrL := open
+            benchL  := open
+        else if open <= firstBuyL
+            avgCostL := posL > 0 ? (avgCostL * posL + open) / (posL + 1) : open
+            posL    := posL + 1                      // gap-down: buy
+            cashL   := cashL - open * pv - comm
+            nTrL    := nTrL + 1
+            lastTrL := open
+            benchL  := open
+        else
+            benchL  := bL
+
+        // SHORT benchmark / gap
+        bS          = lastTrS
+        firstCoverS = rnd(bS - profit)
+        firstSellS  = rnd(bS + interval)
+        if open <= firstCoverS
+            posS    := posS + 1                      // gap-down: cover (avg cost unchanged)
+            cashS   := cashS - open * pv - comm
+            nTrS    := nTrS + 1
+            lastTrS := open
+            benchS  := open
+        else if open >= firstSellS
+            avgCostS := posS < 0 ? (avgCostS * (-posS) + open) / ((-posS) + 1) : open
+            posS    := posS - 1                      // gap-up: add short
+            cashS   := cashS + open * pv - comm
+            nTrS    := nTrS + 1
+            lastTrS := open
+            benchS  := open
+        else
+            benchS  := bS
+
+    // reset every ladder to its morning state
+    array.fill(suLoadedL, true)
+    array.fill(bdFilledL, false)
+    array.fill(scShortS,  true)
+    array.fill(saShortS,  false)
+
+// ===================== Intraday: continuous refilling =====================
+upBar = close >= open
+
+if inited and not na(benchL)
+    // ----- LONG sell-ladder (above): sell @ lvl, rebuy @ lvl-profit -----
+    for j = 0 to nLevels - 1
+        lvl    = rnd(benchL + profit + j * interval)
+        reb    = rnd(lvl - profit)
+        loaded = array.get(suLoadedL, j)
+        if upBar
+            if loaded and high >= lvl
+                posL := posL - 1
+                cashL := cashL + lvl * pv - comm
+                nTrL := nTrL + 1
+                lastTrL := lvl
+                loaded := false
+                array.set(suLoadedL, j, false)
+            if (not loaded) and low <= reb
+                avgCostL := posL > 0 ? (avgCostL * posL + reb) / (posL + 1) : reb
+                posL := posL + 1
+                cashL := cashL - reb * pv - comm
+                nTrL := nTrL + 1
+                lastTrL := reb
+                array.set(suLoadedL, j, true)
+                cyclesL := cyclesL + 1
+        else
+            if (not loaded) and low <= reb
+                avgCostL := posL > 0 ? (avgCostL * posL + reb) / (posL + 1) : reb
+                posL := posL + 1
+                cashL := cashL - reb * pv - comm
+                nTrL := nTrL + 1
+                lastTrL := reb
+                loaded := true
+                array.set(suLoadedL, j, true)
+                cyclesL := cyclesL + 1
+            if loaded and high >= lvl
+                posL := posL - 1
+                cashL := cashL + lvl * pv - comm
+                nTrL := nTrL + 1
+                lastTrL := lvl
+                array.set(suLoadedL, j, false)
+
+    // ----- LONG buy-ladder (below): buy @ lvl, sell @ lvl+profit -----
+    for k = 0 to nLevels - 1
+        lvl    = rnd(benchL - interval * (k + 1))
+        tp     = rnd(lvl + profit)
+        filled = array.get(bdFilledL, k)
+        if not upBar
+            if (not filled) and low <= lvl
+                avgCostL := posL > 0 ? (avgCostL * posL + lvl) / (posL + 1) : lvl
+                posL := posL + 1
+                cashL := cashL - lvl * pv - comm
+                nTrL := nTrL + 1
+                lastTrL := lvl
+                filled := true
+                array.set(bdFilledL, k, true)
+            if filled and high >= tp
+                posL := posL - 1
+                cashL := cashL + tp * pv - comm
+                nTrL := nTrL + 1
+                lastTrL := tp
+                array.set(bdFilledL, k, false)
+                cyclesL := cyclesL + 1
+        else
+            if filled and high >= tp
+                posL := posL - 1
+                cashL := cashL + tp * pv - comm
+                nTrL := nTrL + 1
+                lastTrL := tp
+                filled := false
+                array.set(bdFilledL, k, false)
+                cyclesL := cyclesL + 1
+            if (not filled) and low <= lvl
+                avgCostL := posL > 0 ? (avgCostL * posL + lvl) / (posL + 1) : lvl
+                posL := posL + 1
+                cashL := cashL - lvl * pv - comm
+                nTrL := nTrL + 1
+                lastTrL := lvl
+                array.set(bdFilledL, k, true)
+
+    // depletion: if long inventory wiped out, restore to a fresh block
+    if posL <= 0
+        need = blockInv - int(posL)
+        avgCostL := close
+        posL := blockInv
+        cashL := cashL - need * close * pv - need * comm
+        nTrL := nTrL + need
+        lastTrL := close
+
+if inited and not na(benchS)
+    // ----- SHORT cover-ladder (below): buy back @ cl, re-short @ cl+profit -----
+    for k = 0 to nLevels - 1
+        cl     = rnd(benchS - profit - k * interval)
+        rl     = rnd(cl + profit)
+        isS    = array.get(scShortS, k)
+        if not upBar
+            if isS and low <= cl
+                posS := posS + 1                     // cover (avg cost unchanged)
+                cashS := cashS - cl * pv - comm
+                nTrS := nTrS + 1
+                lastTrS := cl
+                isS := false
+                array.set(scShortS, k, false)
+            if (not isS) and high >= rl
+                avgCostS := posS < 0 ? (avgCostS * (-posS) + rl) / ((-posS) + 1) : rl
+                posS := posS - 1                     // re-short
+                cashS := cashS + rl * pv - comm
+                nTrS := nTrS + 1
+                lastTrS := rl
+                array.set(scShortS, k, true)
+                cyclesS := cyclesS + 1
+        else
+            if (not isS) and high >= rl
+                avgCostS := posS < 0 ? (avgCostS * (-posS) + rl) / ((-posS) + 1) : rl
+                posS := posS - 1                     // re-short
+                cashS := cashS + rl * pv - comm
+                nTrS := nTrS + 1
+                lastTrS := rl
+                isS := true
+                array.set(scShortS, k, true)
+                cyclesS := cyclesS + 1
+            if isS and low <= cl
+                posS := posS + 1                     // cover (avg cost unchanged)
+                cashS := cashS - cl * pv - comm
+                nTrS := nTrS + 1
+                lastTrS := cl
+                array.set(scShortS, k, false)
+
+    // ----- SHORT add-ladder (above): short @ al, buy back @ al-profit -----
+    for j = 0 to nLevels - 1
+        al     = rnd(benchS + interval * (j + 1))
+        bb     = rnd(al - profit)
+        isS    = array.get(saShortS, j)
+        if upBar
+            if (not isS) and high >= al
+                avgCostS := posS < 0 ? (avgCostS * (-posS) + al) / ((-posS) + 1) : al
+                posS := posS - 1                     // add short
+                cashS := cashS + al * pv - comm
+                nTrS := nTrS + 1
+                lastTrS := al
+                isS := true
+                array.set(saShortS, j, true)
+            if isS and low <= bb
+                posS := posS + 1                     // buy back (avg cost unchanged)
+                cashS := cashS - bb * pv - comm
+                nTrS := nTrS + 1
+                lastTrS := bb
+                array.set(saShortS, j, false)
+                cyclesS := cyclesS + 1
+        else
+            if isS and low <= bb
+                posS := posS + 1                     // buy back (avg cost unchanged)
+                cashS := cashS - bb * pv - comm
+                nTrS := nTrS + 1
+                lastTrS := bb
+                isS := false
+                array.set(saShortS, j, false)
+                cyclesS := cyclesS + 1
+            if (not isS) and high >= al
+                avgCostS := posS < 0 ? (avgCostS * (-posS) + al) / ((-posS) + 1) : al
+                posS := posS - 1                     // add short
+                cashS := cashS + al * pv - comm
+                nTrS := nTrS + 1
+                lastTrS := al
+                array.set(saShortS, j, true)
+
+    // depletion: if short inventory fully covered, re-short a fresh block
+    if posS >= 0
+        need = int(posS) + blockInv
+        avgCostS := close
+        posS := -blockInv
+        cashS := cashS + need * close * pv - need * comm
+        nTrS := nTrS + need
+        lastTrS := close
+
+// ===================== Realized / unrealized / equity / drawdown =====================
+realL = inited ? cashL + posL * avgCostL * pv : 0.0     // banked profit (net of commission)
+unreL = inited ? posL * (close - avgCostL) * pv : 0.0   // paper P&L on held inventory
+realS = inited ? cashS + posS * avgCostS * pv : 0.0
+unreS = inited ? posS * (close - avgCostS) * pv : 0.0
+
+eqL = realL + unreL                                     // = cashL + posL*close*pv
+eqS = realS + unreS
+eqC = eqL + eqS
+
+// Grid-cycle lens: each completed open->close round trip banks profit minus 2 commissions
+perCycle = profit * pv - 2 * comm                       // e.g. 0.0011*12500 - 2*1.5 = $10.75
+gridNetL = cyclesL * perCycle
+gridNetS = cyclesS * perCycle
+gridNetC = gridNetL + gridNetS
+
+peakComb := na(peakComb) ? eqC : math.max(peakComb, eqC)
+dd       = peakComb - eqC
+maxDD    := math.max(maxDD, dd)
+
+plotEq = showSide == "Long" ? eqL : showSide == "Short" ? eqS : eqC
+plot(plotEq, "Equity (P&L USD)", color=color.new(color.teal, 0), linewidth=2)
+hline(0, "Break-even", color=color.gray, linestyle=hline.style_dashed)
+
+// ----- Data-window readouts (hover any bar to inspect state) -----
+plot(benchL, "benchL", display=display.data_window)
+plot(benchS, "benchS", display=display.data_window)
+plot(posL,   "posL",   display=display.data_window)
+plot(posS,   "posS",   display=display.data_window)
+plot(realL,  "realized L", display=display.data_window)
+plot(realS,  "realized S", display=display.data_window)
+plot(eqL,    "total L",    display=display.data_window)
+plot(eqS,    "total S",    display=display.data_window)
+plot(nTrL,   "trades L (cum)", display=display.data_window)
+plot(nTrS,   "trades S (cum)", display=display.data_window)
+
+// ----- Per-bar fill log (enable in Debug, read in Pine Logs panel) -----
+if debugLog and barstate.isconfirmed and inited and (nTrL != nTrL[1] or nTrS != nTrS[1])
+    log.info("{0} | benchL {1} benchS {2} | bar L/H {3}/{4} | LONG +{5} pos {6} | SHORT +{7} pos {8} | eqC {9}",
+         str.format_time(time, "yyyy-MM-dd HH:mm"),
+         str.tostring(benchL), str.tostring(benchS),
+         str.tostring(low), str.tostring(high),
+         str.tostring(nTrL - nTrL[1]), str.tostring(posL),
+         str.tostring(nTrS - nTrS[1]), str.tostring(posS),
+         str.tostring(eqC, "#,###.##"))
+
+// ===================== Dashboard =====================
+var table t = table.new(position.top_right, 2, 15, border_width=1)
+f(v) => str.tostring(v, "#,###.##")
+clr(v) => v >= 0 ? color.green : color.red
+if barstate.islast
+    table.cell(t, 0, 0,  "Metric", text_color=color.white, bgcolor=color.new(color.blue, 0))
+    table.cell(t, 1, 0,  "Value",  text_color=color.white, bgcolor=color.new(color.blue, 0))
+    table.cell(t, 0, 1,  "Combined REALIZED")
+    table.cell(t, 1, 1,  f(realL + realS), text_color=clr(realL + realS))
+    table.cell(t, 0, 2,  "Combined UNREALIZED")
+    table.cell(t, 1, 2,  f(unreL + unreS), text_color=clr(unreL + unreS))
+    table.cell(t, 0, 3,  "Combined TOTAL P&L")
+    table.cell(t, 1, 3,  f(eqC), text_color=clr(eqC))
+    table.cell(t, 0, 4,  "Long  realized / total")
+    table.cell(t, 1, 4,  f(realL) + " / " + f(eqL), text_color=clr(eqL))
+    table.cell(t, 0, 5,  "Short realized / total")
+    table.cell(t, 1, 5,  f(realS) + " / " + f(eqS), text_color=clr(eqS))
+    table.cell(t, 0, 6,  "Return on capital %")
+    table.cell(t, 1, 6,  f(eqC / (2 * capPerSide) * 100) + "%")
+    table.cell(t, 0, 7,  "Max drawdown (USD)")
+    table.cell(t, 1, 7,  f(maxDD), text_color=color.red)
+    table.cell(t, 0, 8,  "Long avg cost")
+    table.cell(t, 1, 8,  str.tostring(avgCostL))
+    table.cell(t, 0, 9,  "Short avg cost")
+    table.cell(t, 1, 9,  str.tostring(avgCostS))
+    table.cell(t, 0, 10, "Long inventory")
+    table.cell(t, 1, 10, str.tostring(posL))
+    table.cell(t, 0, 11, "Short inventory")
+    table.cell(t, 1, 11, str.tostring(posS))
+    table.cell(t, 0, 12, "Trades (L / S)")
+    table.cell(t, 1, 12, str.tostring(nTrL) + " / " + str.tostring(nTrS))
+    table.cell(t, 0, 13, "Grid cycles (L / S)")
+    table.cell(t, 1, 13, str.tostring(cyclesL) + " / " + str.tostring(cyclesS))
+    table.cell(t, 0, 14, "Grid banked net (USD)")
+    table.cell(t, 1, 14, f(gridNetC), text_color=clr(gridNetC))
